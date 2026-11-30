@@ -184,6 +184,52 @@ pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
     peer_cred(stream).map(|cred| cred.uid)
 }
 
+/// Returns the SELinux context of the peer of a connected Unix socket (`SO_PEERSEC`),
+/// without trailing NULs, or `None` when the kernel cannot report one (no SELinux, or an
+/// LSM that does not label sockets).
+pub fn peer_context(stream: &UnixStream) -> Option<String> {
+    let mut buf = [0u8; 256];
+    let mut len = buf.len() as libc::socklen_t;
+    let ret = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERSEC,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if ret != 0 {
+        return None;
+    }
+    let len = (len as usize).min(buf.len());
+    let raw = &buf[..len];
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    Some(String::from_utf8_lossy(&raw[..end]).into_owned())
+}
+
+/// Whether the peer is one of the callers the daemon serves privileged requests to:
+/// root (zygote and its pre-specialize children, the monitor, hyos_spawner) or a
+/// late-injected `system_server`.
+///
+/// uid 1000 alone does not identify `system_server`: every app built with
+/// `sharedUserId="android.uid.system"` (Settings and friends) runs as uid 1000 too, and
+/// those are specialized app processes that must not reach module libraries, mount
+/// namespaces or ZN plans. SELinux on stock policy keeps them off the socket today, but
+/// the daemon should not depend on that alone, so a uid 1000 peer must also carry the
+/// `system_server` domain whenever the kernel can report one.
+pub fn peer_is_trusted(stream: &UnixStream) -> bool {
+    match peer_uid(stream) {
+        Some(0) => true,
+        Some(1000) => match peer_context(stream) {
+            Some(ctx) if !ctx.is_empty() => ctx.split(':').nth(2) == Some("system_server"),
+            // No label to check (SELinux disabled): fall back to the uid gate.
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
 /// Creates a `UnixListener` bound to a given path, handling file cleanup and SELinux contexts.
 pub fn unix_listener_from_path(path: &str) -> Result<UnixListener> {
     let _ = fs::remove_file(path);
@@ -207,7 +253,7 @@ pub fn unix_listener_from_path(path: &str) -> Result<UnixListener> {
         Ok(_) => {}
     }
     // Open by DAC, so a late-injected system_server can reach the socket as uid 1000.
-    // This is not the gate: access is controlled by the `0550 system:system` parent
+    // This is not the gate: access is controlled by the `0550 root:system` parent
     // directory, the `zygote_socket` label above on an enforcing device, and the
     // per-action SO_PEERCRED checks in `handle_connection`.
     let chmod_status = Command::new("chmod").arg("777").arg(path).status()?;
