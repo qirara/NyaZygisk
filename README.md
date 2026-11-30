@@ -124,7 +124,7 @@ NyaZygisk uses two strategies to provide a clean mount namespace:
 
 ## Property Spoofing
 
-At boot, if `/data/system_de/nyazygisk/spoof.prop` exists, NyaZygisk applies its entries via `resetprop -n` (bootloader and verified-boot properties early during `zygisk-init.sh`, and debug/build properties later during `service.sh` so early-boot ADB debugging is preserved). User edits to `/data/system_de/nyazygisk/spoof.prop` are preserved across module updates. The default file covers:
+At boot, if `/data/system_de/nyazygisk/spoof.prop` exists, NyaZygisk applies its entries via `resetprop -n` from the `service` stage, once `sys.boot_completed=1` (or after a 120-second timeout), so vendor HALs and early-boot ADB debugging initialize against the genuine boot state. User edits to `/data/system_de/nyazygisk/spoof.prop` are preserved across module updates. The default file covers:
 
 * bootloader and verified boot state (`ro.boot.verifiedbootstate`, `ro.boot.vbmeta.device_state`, `ro.boot.flash.locked`, ...);
 * build type and debuggable flags;
