@@ -36,7 +36,6 @@ use std::{
     time::Duration,
 };
 
-const AID_SYSTEM: u32 = 1000;
 const WORKER_POOL_SIZE: usize = 16;
 const WORKER_QUEUE_CAPACITY: usize = 128;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -239,6 +238,8 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
     let action = DaemonSocketAction::try_from(action)
         .with_context(|| format!("Invalid daemon action code: {}", action))?;
     let peer = utils::peer_uid(&stream);
+    // Root, or a uid 1000 peer that really is system_server (see `peer_is_trusted`).
+    let trusted = utils::peer_is_trusted(&stream);
     trace!("New daemon action: {:?} (peer_uid={:?})", action, peer);
 
     match action {
@@ -248,8 +249,19 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             // before dropping privileges to the forked child's app uid, and a late-injected
             // system_server (uid 1000) for itself. Reject anyone else so an
             // already-specialized app can't poison another pid's cached mount namespace entry.
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            //
+            // Both legitimate callers pass getpid() on the connection they opened, so the
+            // pid must also be the peer's own: the cache is first-come, and a trusted peer
+            // naming some other process would freeze that process's mount view in as the
+            // Clean and Root namespaces every later app is moved into.
+            let peer_pid = utils::peer_cred(&stream).map(|cred| cred.pid);
+            if !trusted {
                 warn!("CacheMountNamespace: rejecting request from untrusted peer {:?} for pid {}", peer, pid);
+            } else if peer_pid != Some(pid) {
+                warn!(
+                    "CacheMountNamespace: rejecting pid {} that is not the caller's own ({:?})",
+                    pid, peer_pid
+                );
             } else {
                 context
                     .mount_manager
@@ -260,7 +272,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             }
         }
         DaemonSocketAction::PingHeartbeat => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !trusted {
                 warn!("PingHeartbeat: rejecting request from untrusted peer {:?}", peer);
                 return Ok(());
             }
@@ -283,6 +295,10 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             context.zn_companions.lock().unwrap().clear();
             context.zn_states.lock().unwrap().clear();
             write_zn_state_file(&HashMap::new());
+            // Root grants and denylist entries may have changed while the framework was
+            // down (a soft reboot is the usual way to apply them), so cached flags from
+            // the previous zygote must not outlive it.
+            invalidate_process_flag_cache();
             // This is the only refresh a zygote restart gets, so a module installed while
             // the system was up would otherwise wait for a full reboot. A bare stop and
             // start runs no boot script at all, and `ksud soft-reboot` -- which does replay
@@ -297,7 +313,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             }
         }
         DaemonSocketAction::SystemServerStarted => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !trusted {
                 warn!("SystemServerStarted: rejecting request from untrusted peer {:?}", peer);
                 return Ok(());
             }
@@ -324,7 +340,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             handle_update_mount_namespace(&mut stream, context)?;
         }
         DaemonSocketAction::ReadModules => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !trusted {
                 warn!("ReadModules: rejecting request from untrusted peer {:?}", peer);
                 stream.write_usize(0)?;
                 return Ok(());
@@ -338,7 +354,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             handle_request_zn_companion_socket(&mut stream, context)?;
         }
         DaemonSocketAction::GetModuleDir => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !trusted {
                 warn!("GetModuleDir: rejecting request from untrusted peer {:?}", peer);
                 return Ok(());
             }
@@ -353,7 +369,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             handle_get_shared_memory_fd(&mut stream)?;
         }
         DaemonSocketAction::GetZnPlan => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !trusted {
                 warn!("GetZnPlan: rejecting request from untrusted peer {:?}", peer);
                 stream.write_usize(0)?;
                 return Ok(());
@@ -361,7 +377,7 @@ fn handle_connection(mut stream: UnixStream, context: &Arc<AppContext>) -> Resul
             handle_get_zn_plan(&mut stream, context)?;
         }
         DaemonSocketAction::ReportZnModule => {
-            if !matches!(peer, Some(0) | Some(AID_SYSTEM)) {
+            if !trusted {
                 warn!("ReportZnModule: rejecting request from untrusted peer {:?}", peer);
                 stream.write_u8(0)?;
                 return Ok(());
@@ -1522,20 +1538,51 @@ fn invalidate_process_flag_cache() {
     }
 }
 
-/// Flushes the flag cache whenever the WebUI rewrites `config.prop`; otherwise a cached
-/// answer would keep serving the old exclusion list until the daemon restarts.
+/// Files whose contents decide the root-grant and denylist bits of `GetProcessFlags`.
+///
+/// The flags are cached in shared memory for the daemon's whole life, so a change made in
+/// the root manager (granting or revoking root, adding an app to the umount / denylist)
+/// would otherwise keep serving the old answer until the next reboot -- which, for an app
+/// newly put on the denylist, means it keeps seeing module mounts it was meant to lose.
+/// A missing file simply reads as `None` and never triggers a flush.
+const ROOT_POLICY_FILES: &[&str] = &[
+    // KernelSU: per-app root profiles and the umount list.
+    "/data/adb/ksu/.allowlist",
+    // APatch: root grants and exclusions.
+    "/data/adb/ap/package_config",
+    // Magisk: su policies and the denylist.
+    "/data/adb/magisk.db",
+];
+
+fn root_policy_mtimes() -> Vec<Option<std::time::SystemTime>> {
+    ROOT_POLICY_FILES
+        .iter()
+        .map(|path| fs::metadata(path).and_then(|m| m.modified()).ok())
+        .collect()
+}
+
+/// Flushes the flag cache whenever the WebUI rewrites `config.prop` or the root manager
+/// rewrites its policy store; otherwise a cached answer would keep serving the old
+/// exclusion list, root grants and denylist until the daemon restarts.
 fn spawn_config_watcher() {
     thread::spawn(|| {
         let mut last = exclude::config_mtime();
+        let mut last_policy = root_policy_mtimes();
         loop {
             thread::sleep(std::time::Duration::from_secs(1));
             let current = exclude::config_mtime();
+            let current_policy = root_policy_mtimes();
             if current != last {
                 last = current;
                 // Re-read first so a miss right after the flush sees the new list.
                 exclude::refresh();
                 invalidate_process_flag_cache();
                 debug!("config.prop changed, process flag cache flushed");
+            }
+            if current_policy != last_policy {
+                last_policy = current_policy;
+                invalidate_process_flag_cache();
+                debug!("root policy changed, process flag cache flushed");
             }
         }
     });

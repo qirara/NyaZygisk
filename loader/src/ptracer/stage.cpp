@@ -29,7 +29,6 @@ namespace {
 
 constexpr uid_t kAidRoot = 0;
 constexpr gid_t kGidRoot = 0;
-constexpr uid_t kAidSystem = 1000;
 constexpr gid_t kGidSystem = 1000;
 constexpr const char *kSystemFileContext = "u:object_r:system_file:s0";
 
@@ -122,17 +121,28 @@ bool mkdir_p(const std::string &path, mode_t mode) {
 
 // The work directory has to be traversable by uid 1000: a late-injected system_server
 // dlopens the library and connects to the control socket in its own context, and that is a
-// DAC check which no SELinux setting relaxes. Hence system:system ownership and 0550 so only
-// root (via CAP_DAC_OVERRIDE) and system may traverse or list it.
+// DAC check which no SELinux setting relaxes. Hence group system and 0550 so only root (via
+// CAP_DAC_OVERRIDE) and system may traverse or list it.
+//
+// The owner is root, not system. Ownership is what lets a process chmod a directory, and
+// this one holds the libzygisk.so that every zygote is injected with: a uid 1000 owner
+// could make it writable and swap the library, turning a system_server compromise into
+// code execution in zygote. Group read and search give system_server exactly the access
+// the owner bits gave it before.
 bool create_sys_perm(const std::string &dir) {
     if (!mkdir_p(dir, 0550)) return false;
+    struct stat st{};
+    if (lstat(dir.c_str(), &st) == -1 || !S_ISDIR(st.st_mode)) {
+        LOGE("stage: %s is not a directory", dir.c_str());
+        return false;
+    }
+    if (chown(dir.c_str(), kAidRoot, kGidSystem) == -1) {
+        LOGW("stage: chown root:system %s failed: %s (%d)", dir.c_str(), strerror(errno), errno);
+    }
     if (chmod(dir.c_str(), 0550) == -1) {
         LOGW("stage: chmod 0550 %s failed: %s (%d)", dir.c_str(), strerror(errno), errno);
     }
     set_selinux_context(dir, kSystemFileContext);
-    if (chown(dir.c_str(), kAidSystem, kGidSystem) == -1) {
-        LOGW("stage: chown system:system %s failed: %s (%d)", dir.c_str(), strerror(errno), errno);
-    }
     return true;
 }
 
@@ -143,7 +153,9 @@ bool copy_file(const std::string &src, const std::string &dst, mode_t mode) {
         return false;
     }
 
-    int out_fd = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    // Never follow a link planted at the destination: these are root writes into a
+    // directory that a less privileged uid can at least list.
+    int out_fd = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode);
     if (out_fd == -1) {
         PLOGE("stage: open dst %s", dst.c_str());
         close(in_fd);
@@ -201,15 +213,20 @@ bool install_lib(const std::string &src, const std::string &dst) {
     if (!create_sys_perm(dst.substr(0, slash))) return false;
 
     std::string tmp = dst + ".new";
+    // Start from a clean name so the copy below always creates a fresh inode of our own.
+    if (unlink(tmp.c_str()) == -1 && errno != ENOENT) {
+        PLOGE("stage: unlink stale %s", tmp.c_str());
+        return false;
+    }
     if (!copy_file(src, tmp, 0644)) return false;
 
+    if (chown(tmp.c_str(), kAidRoot, kGidSystem) == -1) {
+        LOGW("stage: chown root:system %s failed: %s (%d)", tmp.c_str(), strerror(errno), errno);
+    }
     if (chmod(tmp.c_str(), 0644) == -1) {
         LOGW("stage: chmod 0644 %s failed: %s (%d)", tmp.c_str(), strerror(errno), errno);
     }
     set_selinux_context(tmp, kSystemFileContext);
-    if (chown(tmp.c_str(), kAidSystem, kGidSystem) == -1) {
-        LOGW("stage: chown system:system %s failed: %s (%d)", tmp.c_str(), strerror(errno), errno);
-    }
     if (rename(tmp.c_str(), dst.c_str()) == -1) {
         PLOGE("stage: rename %s -> %s", tmp.c_str(), dst.c_str());
         unlink(tmp.c_str());

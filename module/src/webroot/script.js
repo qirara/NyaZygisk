@@ -877,7 +877,7 @@ function setConfigValue(key, value) {
     `printf '${key}=${value}\\n'; } > ${CONFIG_PATH}.tmp && ` +
     `mv ${CONFIG_PATH}.tmp ${CONFIG_PATH} && chmod 0644 ${CONFIG_PATH} && ` +
     `(chcon u:object_r:system_file:s0 ${CONFIG_PATH} 2>/dev/null || true) && ` +
-    `(chown system:system ${CONFIG_PATH} 2>/dev/null || true)`,
+    `(chown root:system ${CONFIG_PATH} 2>/dev/null || true)`,
   );
 }
 

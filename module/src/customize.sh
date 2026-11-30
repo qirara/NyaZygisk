@@ -121,15 +121,18 @@ mv "$TMPDIR/sepolicy.rule" "$MODPATH"
 
 WORK_DIR="@WORK_DIRECTORY@"
 
+# root:system, never system:system: system_server only needs the group bits to reach the
+# daemon socket and libzygisk.so, and an owner could chmod the directory and swap the
+# library every zygote is injected with.
 mkdir -p "$WORK_DIR"
+chown root:system "$WORK_DIR"
 chmod 0550 "$WORK_DIR"
 chcon u:object_r:system_file:s0 "$WORK_DIR"
-chown system:system "$WORK_DIR"
 
 if [ -f "$WORK_DIR/config.prop" ]; then
+  chown root:system "$WORK_DIR/config.prop"
   chmod 0644 "$WORK_DIR/config.prop"
   chcon u:object_r:system_file:s0 "$WORK_DIR/config.prop"
-  chown system:system "$WORK_DIR/config.prop"
 fi
 
 if [ ! -f "$WORK_DIR/spoof.prop" ] && [ -f "$MODPATH/spoof.prop" ]; then
