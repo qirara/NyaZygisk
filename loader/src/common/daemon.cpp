@@ -331,13 +331,22 @@ std::vector<ZnPlanEntry> GetZnPlan(const std::string& process_name, const std::s
     }
 
     size_t count = socket_utils::read_usize(fd);
+    // Same bound as ReadModules: a garbage count must not spin this loop for ages inside
+    // a process that is still being set up.
+    if (count > 4096) {
+        LOGE("GetZnPlan: implausible module count %zu", count);
+        return entries;
+    }
     for (size_t i = 0; i < count; ++i) {
         std::string lib_path = socket_utils::read_string(fd);
         uint8_t companion = socket_utils::read_u8(fd);
         int memfd = socket_utils::recv_fd(fd);
         if (memfd < 0) {
+            // The stream is out of step once a descriptor is missing: the next read would
+            // take the following entry's length out of whatever is left, so stop here
+            // instead of loading modules under the wrong path.
             LOGE("GetZnPlan: failed to receive FD for module %s", lib_path.c_str());
-            continue;
+            break;
         }
         entries.emplace_back(std::move(lib_path), companion != 0, memfd);
     }
